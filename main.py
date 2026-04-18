@@ -11,6 +11,8 @@ import time
 import re
 import os
 import sys
+import threading
+from typing import Optional, List, Dict, Any
 
 # 导入新的AC自动机模块
 from ac_automaton import (
@@ -65,6 +67,8 @@ def test_regex_performance_honest(sensitive_words, text, iterations=3, timeout_s
     诚实的正则表达式性能测试 - 使用全部1000个词
     虽然正则会爆炸，但至少诚实
     
+    使用 threading.Timer 实现跨平台超时（支持Windows和Unix）
+    
     Args:
         sensitive_words: 全部敏感词列表
         text: 测试文本
@@ -77,7 +81,11 @@ def test_regex_performance_honest(sensitive_words, text, iterations=3, timeout_s
     print(f"\n【警告】正在使用全部 {len(sensitive_words)} 个敏感词构建正则表达式...")
     print("【警告】这可能会非常慢，甚至超时或导致内存问题...")
     print("【警告】这是为了展示正则在大量模式下的真实性能问题")
+    print("【提示】Windows用户如果遇到问题，可以跳过此测试")
     print()
+    
+    # 用于线程间通信的结果存储
+    result_container = {'matches': None, 'error': None, 'completed': False}
     
     def build_sensitive_pattern(words):
         """
@@ -108,6 +116,16 @@ def test_regex_performance_honest(sensitive_words, text, iterations=3, timeout_s
         
         return re.compile(combined, re.IGNORECASE)
     
+    def run_match(pattern, text, container):
+        """在线程中执行匹配"""
+        try:
+            matches = list(pattern.finditer(text))
+            container['matches'] = matches
+            container['completed'] = True
+        except Exception as e:
+            container['error'] = str(e)
+            container['completed'] = True
+    
     try:
         # 记录构建时间
         build_start = time.perf_counter()
@@ -125,37 +143,48 @@ def test_regex_performance_honest(sensitive_words, text, iterations=3, timeout_s
         hit_count = 0
         
         for i in range(iterations):
-            print(f"  第 {i+1} 轮匹配... (可能需要很长时间)")
+            print(f"  第 {i+1} 轮匹配... (可能需要很长时间，超时设置: {timeout_seconds}秒)")
             start_time = time.perf_counter()
             
-            # 设置超时检测
-            import signal
+            # 重置容器
+            result_container = {'matches': None, 'error': None, 'completed': False}
             
-            class TimeoutError(Exception):
-                pass
+            # 创建并启动线程
+            match_thread = threading.Thread(
+                target=run_match,
+                args=(pattern, text, result_container)
+            )
+            match_thread.daemon = True  # 设置为守护线程，主程序退出时自动结束
+            match_thread.start()
             
-            def handler(signum, frame):
-                raise TimeoutError("匹配超时")
+            # 等待线程完成或超时
+            match_thread.join(timeout=timeout_seconds)
             
-            # 尝试设置信号处理（仅Unix）
-            try:
-                signal.signal(signal.SIGALRM, handler)
-                signal.alarm(timeout_seconds)
-                
-                matches = list(pattern.finditer(text))
-                hit_count = len(matches)
-                
-                signal.alarm(0)  # 取消闹钟
-            except (TimeoutError, Exception) as e:
-                signal.alarm(0)  # 确保取消闹钟
-                print(f"  ✗ 匹配失败或超时: {e}")
+            # 检查是否完成
+            if not result_container['completed']:
+                print(f"  ✗ 匹配超时 ({timeout_seconds}秒)")
                 print(f"  【结论】正则表达式在 {len(sensitive_words)} 个模式下无法正常工作")
                 return {
                     'timeout': True,
-                    'error': str(e),
+                    'error': f'匹配超时 ({timeout_seconds}秒)',
                     'words_used': len(sensitive_words),
                     'build_time': build_time
                 }
+            
+            # 检查是否有错误
+            if result_container['error'] is not None:
+                print(f"  ✗ 匹配失败: {result_container['error']}")
+                print(f"  【结论】正则表达式在 {len(sensitive_words)} 个模式下无法正常工作")
+                return {
+                    'timeout': False,
+                    'error': result_container['error'],
+                    'words_used': len(sensitive_words),
+                    'build_time': build_time
+                }
+            
+            # 获取结果
+            matches = result_container['matches']
+            hit_count = len(matches)
             
             elapsed = (time.perf_counter() - start_time) * 1000
             times.append(elapsed)

@@ -6,7 +6,6 @@
 """
 
 import time
-import re
 from typing import List, Dict, Tuple, Any, Optional, Set, Callable, Union, Iterable
 from collections import deque, defaultdict
 from abc import ABC, abstractmethod
@@ -189,11 +188,136 @@ class HomophoneProcessor(TextProcessor):
             for homo_char in homophones:
                 self.char_to_base[homo_char] = base_char
     
+    def _rebuild_char_map(self):
+        """重新构建字符映射表"""
+        self.char_to_base = {}
+        for base_char, homophones in self.homophone_dict.items():
+            # 基准字也映射到自己
+            self.char_to_base[base_char] = base_char
+            for homo_char in homophones:
+                self.char_to_base[homo_char] = base_char
+    
     def process(self, char: str) -> str:
         return self.char_to_base.get(char, char)
     
     def get_name(self) -> str:
         return f"homophone({len(self.char_to_base)} chars)"
+    
+    def load_dict_from_file(self, filepath: str, encoding: str = 'utf-8') -> int:
+        """
+        从文件加载同音字表
+        
+        文件格式支持：
+        1. 每行一个同音字组：基准字 同音字1 同音字2 ...（空格分隔）
+           示例：
+           色 涩 瑟 塞
+           情 晴 氰 擎
+           毒 独 读 犊
+        
+        2. 也支持JSON格式
+        
+        Args:
+            filepath: 同音字表文件路径
+            encoding: 文件编码
+        
+        Returns:
+            加载的同音字组数量
+        """
+        import json
+        
+        loaded_count = 0
+        new_dict = {}
+        
+        try:
+            # 先尝试JSON格式
+            with open(filepath, 'r', encoding=encoding) as f:
+                content = f.read()
+                try:
+                    # 尝试解析JSON
+                    data = json.loads(content)
+                    if isinstance(data, dict):
+                        for base_char, homophones in data.items():
+                            if isinstance(homophones, list) and base_char:
+                                new_dict[base_char] = homophones
+                                loaded_count += 1
+                except json.JSONDecodeError:
+                    # 不是JSON，尝试空格分隔的文本格式
+                    pass
+            
+            # 如果不是JSON或JSON解析失败，尝试文本格式
+            if loaded_count == 0:
+                with open(filepath, 'r', encoding=encoding) as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line or line.startswith('#'):
+                            continue
+                        
+                        # 按空格分割
+                        parts = line.split()
+                        if len(parts) >= 1:
+                            base_char = parts[0]
+                            homophones = parts[1:] if len(parts) > 1 else []
+                            new_dict[base_char] = homophones
+                            loaded_count += 1
+        
+        except Exception as e:
+            raise RuntimeError(f"加载同音字表失败: {e}")
+        
+        # 更新字典并重建映射
+        if loaded_count > 0:
+            self.homophone_dict = new_dict
+            self._rebuild_char_map()
+        
+        return loaded_count
+    
+    def load_dict_from_list(self, homophone_list: List[Tuple[str, List[str]]]) -> int:
+        """
+        从列表加载同音字表
+        
+        Args:
+            homophone_list: 同音字组列表，格式：[(基准字, [同音字列表]), ...]
+        
+        Returns:
+            加载的同音字组数量
+        """
+        loaded_count = 0
+        new_dict = {}
+        
+        for base_char, homophones in homophone_list:
+            if base_char and isinstance(homophones, list):
+                new_dict[base_char] = homophones
+                loaded_count += 1
+        
+        # 更新字典并重建映射
+        if loaded_count > 0:
+            self.homophone_dict = new_dict
+            self._rebuild_char_map()
+        
+        return loaded_count
+    
+    def add_homophone_group(self, base_char: str, homophones: List[str]) -> bool:
+        """
+        添加单个同音字组
+        
+        Args:
+            base_char: 基准字
+            homophones: 同音字列表
+        
+        Returns:
+            是否成功添加
+        """
+        if not base_char:
+            return False
+        
+        self.homophone_dict[base_char] = homophones
+        # 重建映射
+        self._rebuild_char_map()
+        return True
+    
+    def clear_dict(self):
+        """清空同音字表"""
+        self.homophone_dict = {}
+        self.char_to_base = {}
 
 
 class ACNode:
@@ -221,40 +345,52 @@ class ACAutomaton:
     5. 支持多种匹配模式
     """
     
-    # 默认干扰字符集合 - 只包含真正的特殊符号
+    # 默认干扰字符集合 - 只包含最常见的特殊符号
     # 不包含数字、中文标点（句号、逗号等）
+    # 用户可按需添加更多干扰字符
     _DEFAULT_NOISE_CHARS = set([
         '!', '@', '#', '$', '%', '^', '&', '*',
         '(', ')', '-', '_', '=', '+', '[', ']',
         '{', '}', '|', '\\', ';', ':', '"', "'",
         '<', '>', '/', '?', '`', '~',
-        '·', '｜', '「', '」', '『', '』', '【',
-        '】', '〔', '〕', '〖', '〗', '〘',
-        '〙', '〚', '〛', '〝', '〞', '〟', '〰',
-        'Ⅰ', 'Ⅱ', 'Ⅲ', 'Ⅳ', 'Ⅴ', 'Ⅵ', 'Ⅶ', 'Ⅷ', 'Ⅸ', 'Ⅹ',
-        '①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩',
-        '⑪', '⑫', '⑬', '⑭', '⑮', '⑯', '⑰', '⑱', '⑲', '⑳',
-        '⑴', '⑵', '⑶', '⑷', '⑸', '⑹', '⑺', '⑻', '⑼', '⑽',
-        'Ⓐ', 'Ⓑ', 'Ⓒ', 'Ⓓ', 'Ⓔ', 'Ⓕ', 'Ⓖ', 'Ⓗ', 'Ⓘ', 'Ⓙ',
-        'ⓐ', 'ⓑ', 'ⓒ', 'ⓓ', 'ⓔ', 'ⓕ', 'ⓖ', 'ⓗ', 'ⓘ', 'ⓙ',
-        'ⓚ', 'ⓛ', 'ⓜ', 'ⓝ', 'ⓞ', 'ⓟ', 'ⓠ', 'ⓡ', 'ⓢ', 'ⓣ',
-        'ⓤ', 'ⓥ', 'ⓦ', 'ⓧ', 'ⓨ', 'ⓩ',
-        '→', '←', '↑', '↓', '↔', '↕', '↖', '↗', '↘', '↙',
-        '▲', '▼', '◀', '▶', '■', '□', '●', '○', '◆', '◇',
-        '★', '☆', '◎', '●', '○', '◇', '◆', '□', '■',
-        '△', '▽', '▷', '◁', '☆', '★', '○', '●', '◇', '◆',
-        '□', '■', '△', '▽', '▷', '◁', '◎', '◉', '◑', '◐',
-        '♂', '♀', '♠', '♣', '♥', '♦', '♤', '♧', '♡', '♢',
-        '☀', '☁', '☂', '☃', '☄', '★', '☆', '☎', '☏', '☐',
-        '☑', '☒', '☢', '☣', '☠', '☯', '☮', '☭', '☪', '☫',
-        '☬', '☭', '☮', '☯', '☸', '☹', '☺', '☻', '☼', '☽',
-        '☾', '☿', '♈', '♉', '♊', '♋', '♌', '♍', '♎', '♏',
-        '♐', '♑', '♒', '♓', '♔', '♕', '♖', '♗', '♘', '♙',
-        '♚', '♛', '♜', '♝', '♞', '♟', '♠', '♡', '♢', '♣',
-        '♤', '♥', '♦', '♧', '♨', '♩', '♪', '♫', '♬', '♭',
-        '♮', '♯', '♰', '♱', '♲', '♳', '♴', '♵', '♶', '♷',
-        '♸', '♹', '♺', '♻', '♼', '♽', '♾', '♿',
     ])
+    
+    # 更多可选的干扰字符（用户可按需添加）：
+    # 中文特殊符号：
+    # '·', '｜', '「', '」', '『', '』', '【', '】', '〔', '〕', '〖', '〗'
+    #
+    # 罗马数字：
+    # 'Ⅰ', 'Ⅱ', 'Ⅲ', 'Ⅳ', 'Ⅴ', 'Ⅵ', 'Ⅶ', 'Ⅷ', 'Ⅸ', 'Ⅹ'
+    #
+    # 带圈数字/字母：
+    # '①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩',
+    # '⑪', '⑫', '⑬', '⑭', '⑮', '⑯', '⑰', '⑱', '⑲', '⑳',
+    # 'Ⓐ', 'Ⓑ', 'Ⓒ', 'Ⓓ', 'Ⓔ', 'Ⓕ', 'Ⓖ', 'Ⓗ', 'Ⓘ', 'Ⓙ',
+    # 'ⓐ', 'ⓑ', 'ⓒ', 'ⓓ', 'ⓔ', 'ⓕ', 'ⓖ', 'ⓗ', 'ⓘ', 'ⓙ',
+    # 'ⓚ', 'ⓛ', 'ⓜ', 'ⓝ', 'ⓞ', 'ⓟ', 'ⓠ', 'ⓡ', 'ⓢ', 'ⓣ',
+    # 'ⓤ', 'ⓥ', 'ⓦ', 'ⓧ', 'ⓨ', 'ⓩ'
+    #
+    # 箭头符号：
+    # '→', '←', '↑', '↓', '↔', '↕', '↖', '↗', '↘', '↙'
+    #
+    # 几何图形：
+    # '▲', '▼', '◀', '▶', '■', '□', '●', '○', '◆', '◇',
+    # '★', '☆', '◎', '△', '▽', '▷', '◁', '◉', '◑', '◐'
+    #
+    # 特殊符号：
+    # '♂', '♀', '♠', '♣', '♥', '♦', '♤', '♧', '♡', '♢',
+    # '☀', '☁', '☂', '☃', '☄', '☎', '☏', '☐', '☑', '☒',
+    # '☢', '☣', '☠', '☯', '☮', '☭', '☪', '☫', '☬', '☸',
+    # '☹', '☺', '☻', '☼', '☽', '☾', '☿', '♈', '♉', '♊',
+    # '♋', '♌', '♍', '♎', '♏', '♐', '♑', '♒', '♓', '♔',
+    # '♕', '♖', '♗', '♘', '♙', '♚', '♛', '♜', '♝', '♞',
+    # '♟', '♨', '♩', '♪', '♫', '♬', '♭', '♮', '♯', '♰',
+    # '♱', '♲', '♳', '♴', '♵', '♶', '♷', '♸', '♹', '♺',
+    # '♻', '♼', '♽', '♾', '♿', '〘', '〙', '〚', '〛', '〝',
+    # '〞', '〟', '〰'
+    #
+    # 使用示例：
+    # filter.add_noise_chars(['①', '②', '③', '→', '←', '★', '☆'])
     
     def __init__(
         self,
@@ -492,7 +628,7 @@ class ACAutomaton:
         Returns:
             Tuple[脱敏文本, 命中统计字典, 总命中次数, 详细匹配列表]
         """
-        # 确保fail指针已构建
+        # 自动构建fail指针（用户无需手动调用）
         if not self._built:
             self.build()
         
@@ -503,25 +639,39 @@ class ACAutomaton:
         total_hits = 0
         matches = []  # 详细匹配信息
         
+        # 预计算有效字符位置映射
+        # valid_indices: 有效字符在原始文本中的位置列表
+        # raw_to_valid: 原始位置 -> 有效字符索引的映射（如果是干扰字符则为-1）
+        valid_indices = []
+        raw_to_valid = [-1] * text_len
+        processed_chars = []  # 预计算处理后的字符
+        
+        valid_idx = 0
+        for i in range(text_len):
+            char = text[i]
+            if self.is_noise_char(char):
+                raw_to_valid[i] = -1
+                continue
+            
+            processed = self._process_char(char)
+            if processed is None:
+                raw_to_valid[i] = -1
+                continue
+            
+            raw_to_valid[i] = valid_idx
+            valid_indices.append(i)
+            processed_chars.append(processed)
+            valid_idx += 1
+        
         current = self._root
         
         # 用于记录需要替换的区间
         replace_intervals = []  # List[Tuple(start, end, word)]
         
-        i = 0
-        while i < text_len:
-            char = text[i]
-            
-            # 检查是否为干扰字符
-            if self.is_noise_char(char):
-                i += 1
-                continue
-            
-            # 字符处理
-            processed = self._process_char(char)
-            if processed is None:
-                i += 1
-                continue
+        # 遍历有效字符
+        for valid_idx, processed in enumerate(processed_chars):
+            # 原始文本位置
+            raw_pos = valid_indices[valid_idx]
             
             # AC自动机状态转移
             # 如果当前字符不在子节点中，跟随fail指针
@@ -530,7 +680,6 @@ class ACAutomaton:
             
             if current is None:
                 current = self._root
-                i += 1
                 continue
             
             # 找到匹配的子节点
@@ -538,44 +687,31 @@ class ACAutomaton:
             
             # 检查输出（所有匹配）
             if current.output:
-                # 当前节点深度
+                # 当前节点深度（有效字符数）
                 match_depth = current.depth
                 
-                # 找到匹配的起始位置（需要回溯找到有效字符）
-                # 因为中间可能有干扰字符
-                temp_i = i
-                chars_found = 0
-                start_pos = i
-                
-                # 从i向前找，找到match_depth个有效字符
-                while temp_i >= 0 and chars_found < match_depth:
-                    c = text[temp_i]
-                    if not self.is_noise_char(c):
-                        p = self._process_char(c)
-                        if p is not None:
-                            chars_found += 1
-                            if chars_found == match_depth:
-                                start_pos = temp_i
-                    temp_i -= 1
-                
-                # 记录所有匹配
-                for word in current.output:
-                    matches.append({
-                        'word': word,
-                        'start': start_pos,
-                        'end': i,
-                        'length': len(word),
-                        'depth': match_depth
-                    })
+                # 直接通过valid_indices数组获取起始位置
+                # valid_idx - match_depth + 1 是起始有效字符的索引
+                start_valid_idx = valid_idx - match_depth + 1
+                if start_valid_idx >= 0:
+                    start_pos = valid_indices[start_valid_idx]
                     
-                    # 记录替换区间
-                    replace_intervals.append((start_pos, i, word))
-                    
-                    # 统计
-                    hit_stats[word] += 1
-                    total_hits += 1
-            
-            i += 1
+                    # 记录所有匹配
+                    for word in current.output:
+                        matches.append({
+                            'word': word,
+                            'start': start_pos,
+                            'end': raw_pos,
+                            'length': len(word),
+                            'depth': match_depth
+                        })
+                        
+                        # 记录替换区间
+                        replace_intervals.append((start_pos, raw_pos, word))
+                        
+                        # 统计
+                        hit_stats[word] += 1
+                        total_hits += 1
         
         # 根据匹配模式处理替换
         if mode == MatchMode.GREEDY:
